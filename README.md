@@ -1,47 +1,59 @@
-# Residentmem - Volatility Plugin
+# Residentmem - Volatility 3 Plugin
 
-`residentmem` for Volatility 2.6 obtains the number of the memory pages resident in memory per module (exe or dll) and per driver from a Windows memory dump.
+`residentmem` for Volatility 3 obtains the number of memory pages resident in memory per module (exe or dll) and per driver from a Windows memory dump.
+
+> This is the Volatility 3 port. The original Volatility 2.6 version is kept on the `volatility2-latest` branch.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+
+## Installation
+
+Copy `residentmem.py` into a directory and point Volatility 3 at it with the
+`-p`/`--plugin-dirs` option (or drop it under `volatility3/framework/plugins/windows/`).
 
 ## Usage
 
 ```
-residentmem: counts how many memory pages resident in a Windows memory dump per module (exe or dll) and system driver.
+usage: vol.py residentmem.ResidentMem [-h] [--pid [PID ...]]
+                                      [--page-size PAGE-SIZE] [--dump]
 
-    Options:
-        -p: Process PID(s)
-            (-p 252 | -p 252,452,2852)
+Counts how many memory pages are resident in a Windows memory image per module
+(exe or dll) and per system driver.
 
-        -D DIR, --dump-dir=DIR: Temporary folder to dump output files
-        
-        --logfile LOGNAME: Logfile to dump full info
-            Creates a logfile containing the full output of the tool (for instance, it allows you to obtain the full module names, not truncated as in the Volatility's output
+optional arguments:
+  -h, --help            show this help message and exit
+  --pid [PID ...]       Process IDs to include (all other processes are excluded)
+                        (e.g. --pid 252  |  --pid 252 452 2852)
+  --page-size PAGE-SIZE
+                        Page size in bytes used to walk the modules (default: 4096)
+  --dump                Dump a CSV (virtual,physical address) file per module/driver
 ```
+
+Notes on differences from the Volatility 2 version:
+
+- `--pid` now takes a space-separated list (Volatility 3 convention) instead of
+  the comma-separated `-p` option.
+- `-D DUMP_DIR` is replaced by `--dump`. CSV files are written to Volatility 3's
+  global output directory (set with `-o DIR`), one file per module/driver
+  (`pid.<pid>.<process>.<module>.csv` and `driver.<module>.csv`).
+- The `--logfile` option has been removed: Volatility 3 does not truncate the
+  full module/path names, and complete, machine-readable output is available via
+  the built-in renderers (`-r csv`, `-r json`, ...).
 
 ## Usage example
 
 ```
-$ python2 vol.py --plugins /path/to/sum -f /path/to/memory.dump residentmem -D dump-dir
-Volatility Foundation Volatility Framework 2.6.1
-Pid  Process      Module Name          File Version   Module Base Resident Total    Path                                           Dump file                                     
----- ------------ -------------------- -------------- ----------- -------- -------- ---------------------------------------------- --------------------------------------
- 216 smss.exe     smss.exe                             0x476e0000       17       19 \SystemRoot\System32\smss.exe                  dump-dir/smss.exe-216-smss.exe.csv     
- 216 smss.exe     ntdll.dll                            0x76da0000      112      316 C:\Windows\SYSTEM32\ntdll.dll                  dump-dir/smss.exe-216-ntdll.dll.csv    
- 288 csrss.exe    csrss.exe            6.1.7600.16385  0x4a510000        4        5 C:\Windows\system32\csrss.exe                  dump-dir/csrss.exe-288-csrss.exe.csv    
- 288 csrss.exe    basesrv.DLL                          0x74f40000       10       14 C:\Windows\system32\basesrv.DLL                dump-dir/csrss.exe-288-basesrv.DLL.csv  
- 288 csrss.exe    winsrv.DLL           6.1.7601.17514  0x74f10000       11       44 C:\Windows\system32\winsrv.DLL                 dump-dir/csrss.exe-288-winsrv.DLL.csv   
- 288 csrss.exe    USER32.dll           6.1.7601.17514  0x758d0000       66      201 C:\Windows\system32\USER32.dll                 dump-dir/csrss.exe-288-USER32.dll.csv   
-[... redacted ...] 
---   --           USBD.SYS             6.1.7600.16385  0x9279b000        2        2 \SystemRoot\system32\DRIVERS\USBD.SYS          dump-dir/drv_USBD.SYS.csv
---   --           termdd.sys                           0x8cb7c000       14       17 \SystemRoot\system32\DRIVERS\termdd.sys        dump-dir/drv_termdd.sys.csv
---   --           pacer.sys                            0x8cc00000       19       31 \SystemRoot\system32\DRIVERS\pacer.sys         dump-dir/drv_pacer.sys.csv
---   --           HIDCLASS.SYS         6.1.7601.17514  0x92781000       19       19 \SystemRoot\system32\DRIVERS\HIDCLASS.SYS      dump-dir/drv_HIDCLASS.SYS.csv
---   --           dump_pciidex.sys     6.1.7600.16385  0x92750000       11       11 \SystemRoot\System32\Drivers\dump_dumpata.sys  dump-dir/drv_dump_dumpata.sys.csv
---   --           VIDEOPRT.SYS         6.1.7600.16385  0x8cf14000       33       33 \SystemRoot\System32\drivers\VIDEOPRT.SYS      dump-dir/drv_VIDEOPRT.SYS.csv
-[... redacted ...]
+$ python3 vol.py -p /path/to/plugin -o dump-dir -f /path/to/memory.dump residentmem --pid 260 --dump
+Volatility 3 Framework 2.28.1
+Pid  Process   Module Name  File Version    Module Base   Resident Total Path                              Dump file
+260  smss.exe  smss.exe     6.1.7601.24545  0x47760000    32       32    \SystemRoot\System32\smss.exe     pid.260.smss.exe.smss.exe.csv
+260  smss.exe  ntdll.dll    -               0x76f40000    177      415   C:\Windows\SYSTEM32\ntdll.dll     pid.260.smss.exe.ntdll.dll.csv
+N/A  --        ntoskrnl.exe 6.1.7601.24545  0xf80001867000 1501    1501  \SystemRoot\system32\ntoskrnl.exe driver.ntoskrnl.exe.csv
+N/A  --        CLFS.SYS     -               0xf88000cb0000 92      96    \SystemRoot\system32\CLFS.SYS     driver.CLFS.SYS.csv
+...
 ```
 
+For drivers, the `Pid` column is `N/A` and the `Process` column is `--`.
 
 ## License
 

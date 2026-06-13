@@ -1,183 +1,272 @@
-import volatility.obj as obj
-import volatility.debug as debug
-import volatility.utils as utils
-import volatility.win32.tasks as tasks
-import volatility.constants as constants
-import volatility.exceptions as exceptions
-import volatility.win32.modules as modules
-import volatility.renderers as renderers
-from volatility.renderers.basic import Address
-from volatility.plugins.common import AbstractWindowsCommand
-import volatility.conf as conf
-import volatility.commands as commands
-import volatility.registry as registry
-import os
+# This file is part of residentmem, a Volatility plugin developed at the
+# RME-DisCo Research Group, University of Zaragoza (Spain).
+#
+# residentmem counts how many memory pages of each module (exe/dll) and system
+# driver are resident in a Windows memory image.
+#
+# This is the Volatility 3 port of the original Volatility 2 plugin.
+#
+# Authors:
+#     Miguel Martin-Perez (original author)
+#     Ricardo J. Rodriguez
+#
+# Licensed under the GNU GPLv3 license.
+
+import contextlib
+import logging
+from typing import Iterable, List, Tuple
+
+from volatility3.framework import exceptions, interfaces, renderers
+from volatility3.framework.configuration import requirements
+from volatility3.framework.renderers import format_hints
+from volatility3.framework.symbols import intermed
+from volatility3.framework.symbols.windows.extensions import pe
+from volatility3.plugins.windows import modules, pslist, verinfo
+
+vollog = logging.getLogger(__name__)
 
 # Default page size in bytes; can be overridden with --page-size.
-PAGE_SIZE = 4096
+PAGE_SIZE = 0x1000
 
-class ResidentMem(AbstractWindowsCommand):
-    """ residentmem: counts how many memory pages resident in a Windows memory dump per module (exe or dll) and system driver.
-    
-        Options:
-            -p: Process PID(s)
-                (-p 252 | -p 252,452,2852)
 
-            -D DIR, --dump-dir=DIR: Temporary folder to dump output files.
-                    Create a CSV file containing the relation of virtual address and physical address, one file per module or driver.
-            
-            --logfile LOGNAME: Logfile to dump full info
-                    Creates a logfile containing the full output of the tool (for instance, it allows you to obtain the full module names, not truncated as in the Volatility's output
+class ResidentMem(interfaces.plugins.PluginInterface):
+    """Counts how many memory pages are resident in a Windows memory image per
+    module (exe or dll) and per system driver."""
 
-            --page-size BYTES: Page size in bytes used to walk the modules (default: 4096)
-     """
+    _required_framework_version = (2, 0, 0)
+    _version = (1, 0, 0)
 
-    def __init__(self, config, *args, **kwargs):
-        AbstractWindowsCommand.__init__(self, config, *args, **kwargs)
-        self._config.add_option('DUMP-DIR', short_option='D', help='Directory in which to dump files', action='store', type='str')
-        self._config.add_option('PID', short_option='p', help='Process ID', action='store',type='str')
-        self._config.add_option('LOGFILE', help='Logfile to dump full info', action='store',type='str')
-        self._config.add_option('PAGE-SIZE', help='Page size in bytes (default: {})'.format(PAGE_SIZE), action='store', type='int', default=PAGE_SIZE)
+    @classmethod
+    def get_requirements(cls) -> List[interfaces.configuration.RequirementInterface]:
+        return [
+            requirements.ModuleRequirement(
+                name="kernel",
+                description="Windows kernel",
+                architectures=["Intel32", "Intel64"],
+            ),
+            requirements.VersionRequirement(
+                name="pslist", component=pslist.PsList, version=(3, 0, 0)
+            ),
+            requirements.VersionRequirement(
+                name="modules", component=modules.Modules, version=(3, 0, 0)
+            ),
+            requirements.VersionRequirement(
+                name="verinfo", component=verinfo.VerInfo, version=(1, 0, 0)
+            ),
+            requirements.ListRequirement(
+                name="pid",
+                element_type=int,
+                description="Process IDs to include (all other processes are excluded)",
+                optional=True,
+            ),
+            requirements.IntRequirement(
+                name="page-size",
+                description="Page size in bytes used to walk the modules "
+                "(default: {})".format(PAGE_SIZE),
+                default=PAGE_SIZE,
+                optional=True,
+            ),
+            requirements.BooleanRequirement(
+                name="dump",
+                description="Dump a CSV (virtual,physical address) file per module/driver",
+                default=False,
+                optional=True,
+            ),
+        ]
 
-    def write_to_file(self, filename, _list):
-        
-        with open(filename, "w+") as f:
-            f.write("VADDR,PHYADDR\n")
-            for vaddr, phyaddr in _list:
-                f.write("{},{}\n".format(hex(vaddr), hex(phyaddr)))   
+    def _walk_pages(
+        self, layer: interfaces.layers.TranslationLayerInterface, base: int, size: int
+    ) -> Tuple[int, List[Tuple[int, int]]]:
+        """Walk every page of a module/driver, counting how many are resident and,
+        when dumping is enabled, collecting their virtual/physical address pairs.
 
-    def calculate(self):
-        """ Walk every module (per process) and every system driver, counting how
-        many of their pages are resident in the dump versus the total number of
-        pages, and optionally dumping the virtual/physical address mapping. """
+        Returns a (count_valid_pages, mapping) tuple. mapping is only populated
+        when the --dump option is set, to avoid the cost of translating every
+        page otherwise."""
 
-        self.addr_space = utils.load_as(self._config)
-        page_size = self._config.PAGE_SIZE
-        if self._config.PID:
-            pids = self._config.PID.split(',')
+        page_size = self.config["page-size"]
+        dump = self.config["dump"]
+        count_valid_pages = 0
+        mapping: List[Tuple[int, int]] = []
+        for i in range(0, size, page_size):
+            vaddr = base + i
+            if not layer.is_valid(vaddr, page_size):
+                continue
+            count_valid_pages += 1
+            if dump:
+                # mapping() yields (offset, sublength, mapped_offset, mapped_length,
+                # layer); the physical address is mapped_offset (3rd element).
+                with contextlib.suppress(exceptions.InvalidAddressException):
+                    phyaddr = next(iter(layer.mapping(vaddr, 0)))[2]
+                    mapping.append((vaddr, phyaddr))
+        return count_valid_pages, mapping
 
-        log_file = None
-        if self._config.LOGFILE:
-            log_file = open(self._config.LOGFILE, "w+")
+    def _dump_csv(self, filename: str, mapping: Iterable[Tuple[int, int]]) -> str:
+        """Write the virtual/physical address mapping to a CSV file via the
+        configured file handler. Returns the produced file name, or an error
+        string on failure."""
 
-        # Modules on user space
-        for task in tasks.pslist(self.addr_space):
-            if (not self._config.PID) or (str(task.UniqueProcessId) in pids):
-                task_space = task.get_process_address_space()
-                for mod in task.get_load_modules():
-                    count_valid_pages = 0
-                    _list = []
-                    for i in range(0, mod.SizeOfImage, page_size):
-                        if task_space.is_valid_address(mod.DllBase + i):
-                            count_valid_pages += 1
-                            _list.append([mod.DllBase + i, task_space.vtop(mod.DllBase + i)])
+        try:
+            file_handle = self.open(filename)
+            with file_handle as fh:
+                fh.write(b"VADDR,PHYADDR\n")
+                for vaddr, phyaddr in mapping:
+                    fh.write("{},{}\n".format(hex(vaddr), hex(phyaddr)).encode())
+            return file_handle.preferred_filename
+        except Exception as excp:
+            vollog.debug("Unable to dump CSV file {}: {}".format(filename, excp))
+            return "Error outputting file"
 
-                    dump_file = None
-                    if self._config.DUMP_DIR:
-                        if not os.path.exists(self._config.DUMP_DIR):
-                            os.makedirs(self._config.DUMP_DIR)
-                        # Create dump_file
-                        dump_file = os.path.join(self._config.DUMP_DIR,'{0}-{1}-{2}.csv'.format(task.ImageFileName, task.UniqueProcessId, mod.BaseDllName.v()))
-                        self.write_to_file(dump_file, _list)
-                        
-                    # ceil: must match the number of pages walked by the loop
-                    # above, otherwise resident could exceed total when SizeOfImage
-                    # is not a multiple of page_size.
-                    total_pages = (mod.SizeOfImage + page_size - 1) / page_size
-                    if log_file:
-                        baseDllName = (mod.BaseDllName.v())
-                        if type(baseDllName) == obj.NoneObject:
-                            baseDllName = '-----'
-                        fullDllName = mod.FullDllName.v()
-                        if type(fullDllName) == obj.NoneObject:
-                            fullDllName = '-----'
-                        log_file.write('\t'.join((str(task.UniqueProcessId), str(task.ImageFileName), baseDllName, str(mod.DllBase.v()), str(count_valid_pages), str(total_pages), fullDllName)) + '\n')
-                    version = obj.Object("_IMAGE_DOS_HEADER", mod.DllBase, task_space).get_version_info()
-                    yield (task.UniqueProcessId, task.ImageFileName, mod.BaseDllName.v(), mod.DllBase.v(), count_valid_pages, total_pages, mod.FullDllName.v(), dump_file, version.FileInfo.file_version() if version else '')
+    @staticmethod
+    def _read_name(unicode_string) -> object:
+        """Read a _UNICODE_STRING module name, returning an UnreadableValue when
+        the underlying buffer cannot be accessed."""
 
-        # Drivers -- part of this code is inspired in moddump plugin 
-        mods = dict((mod.DllBase.v(), mod) for mod in modules.lsmod(self.addr_space))
-        procs = list(tasks.pslist(self.addr_space))
+        with contextlib.suppress(exceptions.InvalidAddressException):
+            return unicode_string.get_string()
+        return renderers.UnreadableValue()
 
-        for mod in mods.values():
-            mod_base = mod.DllBase.v()
-            space = tasks.find_space(self.addr_space, procs, mod_base)
-            count_valid_pages = 0
-            _list = []
-            # If find_space could not resolve the driver's address space we
-            # cannot probe its pages, so count_valid_pages stays 0 (resident is
-            # reported as 0, i.e. not measured) for this driver.
-            if space != None:
-                for i in range(0, mod.SizeOfImage, page_size):
-                    if space.is_valid_address(mod.DllBase + i):
-                        count_valid_pages += 1
-                        _list.append([mod.DllBase+i, space.vtop(mod.DllBase + i)])
+    def _file_version(
+        self, pe_table_name: str, layer_name: str, base_address: int
+    ) -> object:
+        """Obtain the PE file version string at base_address, mirroring the
+        version info reported by the original plugin."""
 
-            dump_file = None
-            if self._config.DUMP_DIR:
-                if not os.path.exists(self._config.DUMP_DIR):
-                    os.makedirs(self._config.DUMP_DIR)
-                # Create dump_file
-                dump_file = os.path.join(self._config.DUMP_DIR,'drv_{}.csv'.format(mod.BaseDllName.v()))
-                self.write_to_file(dump_file, _list)
+        try:
+            major, minor, product, build = verinfo.VerInfo.get_version_information(
+                self.context, pe_table_name, layer_name, base_address
+            )
+            return "{}.{}.{}.{}".format(major, minor, product, build)
+        except (
+            exceptions.InvalidAddressException,
+            ValueError,
+            TypeError,
+            AttributeError,
+        ):
+            return renderers.UnreadableValue()
 
-            # ceil: keep it consistent with the page-walking loop above.
-            total_pages = (mod.SizeOfImage + page_size - 1) / page_size
-            if log_file:
-                log_file.write('\t'.join(('--', '--', str(mod.BaseDllName.v()), str(mod.DllBase.v()), str(count_valid_pages), str(total_pages), str(mod.FullDllName.v()))) + '\n')
-            # Read the driver header from its own (kernel) address space; fall
-            # back to the base address space when find_space could not resolve it.
-            version_space = space if space is not None else self.addr_space
-            version = obj.Object("_IMAGE_DOS_HEADER", mod.DllBase, version_space).get_version_info()
-            yield ('--', '--', mod.BaseDllName.v(), mod.DllBase.v(), count_valid_pages, total_pages, mod.FullDllName.v(), dump_file,  version.FileInfo.file_version() if version else '')
-        
-        if self._config.LOGFILE:
-            log_file.close()
+    def _generator(self):
+        kernel = self.context.modules[self.config["kernel"]]
+        page_size = self.config["page-size"]
 
-    def unified_output(self, data):
-        columns = [('Pid', str),
-                   ('Process', str),
-                   ('Module Name', str),
-                   ('File Version', str),
-                   ('Module Base', Address),
-                   ('Resident', int),
-                   ('Total', int),
-                   ('Path', str)]
-        if self._config.DUMP_DIR:
-            columns = columns + [('Dump file', str)]
-        return renderers.TreeGrid(columns, self.generator(data))
+        pe_table_name = intermed.IntermediateSymbolTable.create(
+            self.context, self.config_path, "windows", "pe", class_types=pe.class_types
+        )
 
-    def generator(self, data):
-        for pid, process, module, address, resident_pages, total_pages, path, dump, version in data:
-            row = [str(pid),
-                   str(process),
-                   str(module),
-                   str(version),
-                   Address(address),
-                   int(resident_pages),
-                   int(total_pages),
-                   str(path)]
-            if self._config.DUMP_DIR:
-                row = row + [str(dump)]
-            yield (0, row)
+        # ---- Modules in user space ----
+        for proc in pslist.PsList.list_processes(
+            context=self.context,
+            kernel_module_name=self.config["kernel"],
+            filter_func=pslist.PsList.create_pid_filter(self.config.get("pid", None)),
+        ):
+            proc_id = proc.UniqueProcessId
+            proc_name = proc.ImageFileName.cast(
+                "string", max_length=proc.ImageFileName.vol.count, errors="replace"
+            )
+            try:
+                proc_layer_name = proc.add_process_layer()
+            except exceptions.InvalidAddressException:
+                vollog.debug("Unable to access layer for process {}".format(proc_id))
+                continue
+            proc_layer = self.context.layers[proc_layer_name]
 
-    def render_text(self, outfd, data):
+            for entry in proc.load_order_modules():
+                try:
+                    base = int(entry.DllBase)
+                    size = int(entry.SizeOfImage)
+                except exceptions.InvalidAddressException:
+                    continue
 
-        table_header = [('Pid', '4'),
-                        ('Process', '12'),
-                        ('Module Name', '20'),
-                        ('File Version', '14'),
-                        ('Module Base', '[addr]'),
-                        ('Resident', '8'),
-                        ('Total', '8'),
-                        ('Path', '46')]
-        if self._config.DUMP_DIR:
-            table_header = table_header + [('Dump file', '46')]
-        self.table_header(outfd, table_header)
-          
-        if self._config.DUMP_DIR:
-            for pid, process, module, address, resident_pages, total_pages, path, dump, version in data:
-                self.table_row(outfd, pid, process, module, version, address, resident_pages, total_pages, path, dump)
-        else: 
-            for pid, process, module, address, resident_pages, total_pages, path, dump, version in data:
-                self.table_row(outfd, pid, process, module, version, address, resident_pages, total_pages, path)
+                count_valid_pages, mapping = self._walk_pages(proc_layer, base, size)
+                # ceil division: must match the number of pages walked above,
+                # otherwise resident could exceed total when SizeOfImage is not
+                # a multiple of page_size.
+                total_pages = (size + page_size - 1) // page_size
+
+                base_name = self._read_name(entry.BaseDllName)
+                full_name = self._read_name(entry.FullDllName)
+                version = self._file_version(pe_table_name, proc_layer_name, base)
+
+                dump_file = renderers.NotApplicableValue()
+                if self.config["dump"]:
+                    filename = "pid.{}.{}.{}.csv".format(proc_id, proc_name, base_name)
+                    dump_file = self._dump_csv(filename, mapping)
+
+                yield (
+                    0,
+                    (
+                        proc_id,
+                        proc_name,
+                        base_name,
+                        version,
+                        format_hints.Hex(base),
+                        count_valid_pages,
+                        total_pages,
+                        full_name,
+                        dump_file,
+                    ),
+                )
+
+        # ---- Drivers ----
+        # Each driver is probed against the session layer that maps it (the vol3
+        # equivalent of vol2's tasks.find_space), falling back to the kernel layer.
+        session_layers = list(
+            modules.Modules.get_session_layers(self.context, self.config["kernel"])
+        )
+
+        for mod in modules.Modules.list_modules(self.context, self.config["kernel"]):
+            try:
+                base = int(mod.DllBase)
+                size = int(mod.SizeOfImage)
+            except exceptions.InvalidAddressException:
+                continue
+
+            layer_name = modules.Modules.find_session_layer(
+                self.context, session_layers, base
+            )
+            if layer_name is None:
+                layer_name = kernel.layer_name
+            mod_layer = self.context.layers[layer_name]
+
+            count_valid_pages, mapping = self._walk_pages(mod_layer, base, size)
+            total_pages = (size + page_size - 1) // page_size
+
+            base_name = self._read_name(mod.BaseDllName)
+            full_name = self._read_name(mod.FullDllName)
+            version = self._file_version(pe_table_name, layer_name, base)
+
+            dump_file = renderers.NotApplicableValue()
+            if self.config["dump"]:
+                filename = "driver.{}.csv".format(base_name)
+                dump_file = self._dump_csv(filename, mapping)
+
+            yield (
+                0,
+                (
+                    renderers.NotApplicableValue(),
+                    "--",
+                    base_name,
+                    version,
+                    format_hints.Hex(base),
+                    count_valid_pages,
+                    total_pages,
+                    full_name,
+                    dump_file,
+                ),
+            )
+
+    def run(self):
+        return renderers.TreeGrid(
+            [
+                ("Pid", int),
+                ("Process", str),
+                ("Module Name", str),
+                ("File Version", str),
+                ("Module Base", format_hints.Hex),
+                ("Resident", int),
+                ("Total", int),
+                ("Path", str),
+                ("Dump file", str),
+            ],
+            self._generator(),
+        )
